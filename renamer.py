@@ -23,7 +23,7 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from datetime import datetime
 
-APP_VERSION = "1.0.18"
+APP_VERSION = "1.0.19"
 
 CRASH_LOG_DIR  = os.path.expanduser("~/.ezlogger/crashes")
 CRASH_EMAIL_TO = "zachjkeding@gmail.com"
@@ -2466,6 +2466,42 @@ def _install_folder_nav_monitor(tag_window):
         1 << 10, handler)   # NSEventMaskKeyDown
 
 
+_ql_nav_target  = None
+_ql_nav_monitor = None
+
+
+def _install_quicklook_nav_monitor(tag_window):
+    """Like Finder: while Quick Look is open, ↑ / ↓ preview the previous / next
+    clip without closing the panel, and SPACE closes it."""
+    global _ql_nav_target, _ql_nav_monitor
+    _ql_nav_target = tag_window
+    if _ql_nav_monitor is not None:
+        return
+    from AppKit import NSEvent
+
+    def handler(event):
+        try:
+            target = _ql_nav_target
+            panel  = _ql_panel
+            if (target is None or panel is None or not panel.isVisible()
+                    or event.window() is None or event.window() != panel
+                    or (event.modifierFlags() & (0x100000 | 0x20000 | 0x80000 | 0x40000))):
+                return event
+            code = event.keyCode()
+            if code in (125, 126):                 # ↓ / ↑
+                target._quicklook_step(1 if code == 125 else -1)
+                return None
+            if (event.charactersIgnoringModifiers() or "") == " ":
+                close_quicklook()
+                return None
+            return event
+        except Exception:
+            return event
+
+    _ql_nav_monitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+        1 << 10, handler)   # NSEventMaskKeyDown
+
+
 def log_stat(session, player, play, rating, steps=None):
     """Append one tagged-clip event to STATS_FILE. steps is {step label: value}."""
     _now = datetime.now()
@@ -3909,6 +3945,7 @@ class TagWindowV2:
         self.win.setReleasedWhenClosed_(False)
         _install_cmd_z_monitor(self)
         _install_folder_nav_monitor(self)
+        _install_quicklook_nav_monitor(self)
         self.win.setTitlebarAppearsTransparent_(True)
         try:
             self.win.setAppearance_(
@@ -9621,6 +9658,39 @@ class TagWindowV2:
             close_quicklook()
             quicklook(str(self._files[row]))
 
+    def _quicklook_step(self, delta):
+        """↑ / ↓ in the Quick Look panel: select the previous / next clip in the
+        list the preview came from and show it, keeping the panel open."""
+        from AppKit import NSIndexSet
+        if not self._files:
+            return
+        naming = getattr(self, "current_section", None) == "session"
+        if naming:
+            cur = getattr(self, "_naming_focused_row", -1)
+        else:
+            if self.step is not None:
+                # Finalize renames the selected clip, so never move it mid-log
+                self._set_v2_hint("Finish or cancel this log before moving to another clip")
+                return
+            cur = self._selected_file_idx
+        if cur < 0:
+            new = 0
+        else:
+            new = max(0, min(len(self._files) - 1, cur + delta))
+            if new == cur:
+                return
+        table = getattr(self, "_naming_clips_table" if naming else "_file_list_table", None)
+        if table is not None:
+            table.selectRowIndexes_byExtendingSelection_(
+                NSIndexSet.indexSetWithIndex_(new), False)
+            table.scrollRowToVisible_(new)
+        if naming:
+            self._on_naming_row_clicked(new)
+        else:
+            self._on_file_selected(new)
+            self._set_v2_hint("Previewing…  ↑↓ for other clips  ·  ENTER to start logging")
+        quicklook(str(self._files[new]))
+
     def _session_choose_folder(self):
         folder = pick_folder_dialog()
         if folder:
@@ -12678,7 +12748,8 @@ class TagWindowV2:
                 ("subhead", "FILE LIST"),
                 ("table", [
                     ("↑ / ↓", "Navigate between files"),
-                    ("SPACE",  "QuickLook preview"),
+                    ("SPACE",  "QuickLook preview · press again to close"),
+                    ("↑ / ↓ in preview", "Preview the previous / next clip without closing"),
                 ]),
                 ("subhead", "GLOBAL"),
                 ("table", [
